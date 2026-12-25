@@ -9,10 +9,15 @@ Features:
 - Rotate counterclockwise / clockwise
 - Center button
 - Home and Back buttons
-- Device screenshot capture to the computer Downloads folder using adb pull
+- Device screenshot (.png) and screen video (.mp4) capture to a configurable save folder using adb pull
 - Custom command runner loaded from comands.txt / commands.txt
 - Automatic physical touchscreen recording through adb getevent
 - Named gesture profiles and timing-aware adb input replay
+- Replay speed control and dry-run preview before replaying a profile
+- Macro runner that chains several commands from macros.txt
+- Detected device list dropdown with automatic serial selection
+- Emergency stop (STOP ALL button or Esc) for every running action
+- Confirmation dialogs before dangerous custom commands or macro steps
 - Optional Always on top mode
 - Vertically resizable window
 - Windows console hiding support
@@ -29,6 +34,7 @@ import ctypes
 import json
 import math
 import os
+import queue
 import re
 import shlex
 import struct
@@ -40,11 +46,16 @@ import time
 from datetime import datetime
 from pathlib import Path
 import tkinter as tk
-from tkinter import messagebox, ttk
+from tkinter import filedialog, messagebox, ttk
 
 APP_DIR = Path(__file__).resolve().parent
 CUSTOM_COMMAND_PRIMARY_FILE = "comands.txt"  # Kept as requested by the user.
 CUSTOM_COMMAND_FALLBACK_FILE = "commands.txt"
+MACRO_FILE = "macros.txt"
+SETTINGS_FILE = APP_DIR / "ccp_settings.json"
+SETTINGS_VERSION = 1
+DEFAULT_OUTPUT_DIR = Path.home() / "Downloads"
+DEVICE_AUTO_POLL_INTERVAL_MS = 3000
 GESTURE_PROFILE_FILE = APP_DIR / "gesture_profiles.json"
 GESTURE_PROFILE_VERSION = 1
 MAX_PROFILE_GESTURES = 5000
@@ -59,6 +70,21 @@ GESTURE_LABELS = {
     "zoom_out": "Zoom out",
 }
 
+# AAOS hardware keycodes for physical panel buttons (injected via car_service).
+KEY_CODES = {
+    "tilt_up": 280,
+    "tilt_down": 281,
+    "tilt_left": 282,
+    "tilt_right": 283,
+    "enter": 23,
+    "home": 3,
+    "back": 4,
+}
+ROTARY_KEYS = frozenset({"rotate_left", "rotate_right"})
+LONG_PRESS_THRESHOLD_MS = 500
+ROTARY_HOLD_INITIAL_DELAY_MS = 350
+ROTARY_HOLD_MIN_INTERVAL_MS = 80
+
 # AAOS car_service commands and Android key events.
 COMMANDS = {
     "rotate_left": ["shell", "cmd", "car_service", "inject-rotary"],
@@ -68,8 +94,8 @@ COMMANDS = {
     "tilt_left": ["shell", "cmd", "car_service", "inject-key", "282"],
     "tilt_right": ["shell", "cmd", "car_service", "inject-key", "283"],
     "enter": ["shell", "cmd", "car_service", "inject-key", "23"],
-    "home": ["shell", "input", "keyevent", "3"],
-    "back": ["shell", "input", "keyevent", "4"],
+    "home": ["shell", "cmd", "car_service", "inject-key", "3"],
+    "back": ["shell", "cmd", "car_service", "inject-key", "4"],
 }
 
 ICONS = {
@@ -99,16 +125,16 @@ ACTION_NAMES = {
 }
 
 TOOLTIPS = {
-    "rotate_left": "Rotate counterclockwise",
-    "rotate_right": "Rotate clockwise",
-    "tilt_up": "Nudge up",
-    "tilt_down": "Nudge down",
-    "tilt_left": "Nudge left",
-    "tilt_right": "Nudge right",
-    "enter": "Center button",
-    "home": "Home button",
-    "back": "Back button",
-    "screenshot": "Capture device screenshot to Downloads",
+    "rotate_left": "Rotate counterclockwise (hold to spin continuously)",
+    "rotate_right": "Rotate clockwise (hold to spin continuously)",
+    "tilt_up": "Nudge up (press & hold like a physical key)",
+    "tilt_down": "Nudge down (press & hold like a physical key)",
+    "tilt_left": "Nudge left (press & hold like a physical key)",
+    "tilt_right": "Nudge right (press & hold like a physical key)",
+    "enter": "Center button (press & hold like a physical key)",
+    "home": "Home button (press & hold like a physical key)",
+    "back": "Back button (press & hold like a physical key)",
+    "screenshot": "Capture device screenshot (.png) to the default save folder",
 }
 
 
@@ -116,6 +142,424 @@ SAMPLE_COMMANDS_TEXT = """adb shell dumpsys window
 adb shell dumpsys meminfo
 adb devices
 """
+
+SAMPLE_MACROS_TEXT = """# One macro per line:  Name :: command ;; command ;; wait 500 ;; command
+# 'wait <ms>' pauses for that many milliseconds before the next command.
+Home then back :: adb shell input keyevent 3 ;; wait 500 ;; adb shell input keyevent 4
+"""
+
+# Tokens and token pairs that make a custom command or macro step too risky to
+# run silently. High risk destroys data or state that cannot be restored, so a
+# confirmation dialog is required. Medium risk only disrupts the session.
+HIGH_RISK_TOKENS = frozenset(
+    {
+        "rm", "dd", "mkfs", "wipe", "wipe_data", "-w",
+        "reboot", "shutdown", "fastboot", "flashall", "recovery", "bootloader",
+        "factory_reset",
+    }
+)
+HIGH_RISK_PAIRS = frozenset({("pm", "uninstall"), ("pm", "clear"), ("pm", "reset")})
+MEDIUM_RISK_TOKENS = frozenset({"disconnect", "force-stop", "disable-user"})
+MEDIUM_RISK_PAIRS = frozenset({("settings", "put"), ("pm", "disable"), ("am", "kill")})
+
+REPLAY_SPEEDS = ["0.25x", "0.5x", "1x", "1.5x", "2x"]
+
+
+def assess_command_risk(tokens: list[str]) -> tuple[str, list[str]]:
+    """Classify a built command as "high", "medium" or "none" risk.
+
+    Matching works on whole lowercased tokens and adjacent token pairs so that
+    harmless words containing a risky substring (e.g. "permissions") do not
+    trigger a warning.
+    """
+    lowered = [token.lower() for token in tokens]
+    matched = [token for token in lowered if token in HIGH_RISK_TOKENS]
+    matched += [f"{a} {b}" for a, b in zip(lowered, lowered[1:]) if (a, b) in HIGH_RISK_PAIRS]
+    if matched:
+        return "high", matched
+
+    matched = [token for token in lowered if token in MEDIUM_RISK_TOKENS]
+    matched += [f"{a} {b}" for a, b in zip(lowered, lowered[1:]) if (a, b) in MEDIUM_RISK_PAIRS]
+    if matched:
+        return "medium", matched
+    return "none", []
+
+
+def build_key_event_command(
+    adb_base: list[str],
+    key: str,
+    action: str | None = None,
+    down_delay_ms: int | None = None,
+) -> list[str]:
+    """Build an AAOS `cmd car_service inject-key` command for a physical panel button.
+
+    In AOSP CarShellCommand, options (-a down|up or -t down_delay_ms) must precede
+    the key_code argument.
+    """
+    if key not in KEY_CODES:
+        raise ValueError(f"Unsupported physical key: {key}")
+    code = str(KEY_CODES[key])
+    cmd = list(adb_base) + ["shell", "cmd", "car_service", "inject-key"]
+    if action is not None:
+        if action not in {"down", "up"}:
+            raise ValueError(f"Unsupported key action: {action}")
+        cmd.extend(["-a", action])
+    elif down_delay_ms is not None and down_delay_ms > 0:
+        cmd.extend(["-t", str(int(down_delay_ms))])
+    cmd.append(code)
+    return cmd
+
+
+def build_key_fallback_command(adb_base: list[str], key: str, long_press: bool = False) -> list[str]:
+    """Build a standard Android `input keyevent` fallback for non-AAOS devices."""
+    if key not in KEY_CODES:
+        raise ValueError(f"Unsupported physical key: {key}")
+    cmd = list(adb_base) + ["shell", "input", "keyevent"]
+    if long_press:
+        cmd.append("--longpress")
+    cmd.append(str(KEY_CODES[key]))
+    return cmd
+
+
+def detect_inject_key_fallback(output_lines: list[str]) -> str | None:
+    """Inspect failed `inject-key -a down` output to determine if a fallback applies."""
+    combined = "\n".join(output_lines).lower()
+    if (
+        "can't find service: car_service" in combined
+        or "service car_service" in combined
+        or "not found" in combined and "car_service" in combined
+    ):
+        return "input_keyevent"
+    if (
+        "unknown option" in combined
+        or "invalid option" in combined
+        or "invalid action" in combined
+        or "unexpected argument" in combined
+    ):
+        return "inject_key_timed"
+    return None
+
+
+class PhysicalKeyController:
+    """Serialize real-time hardware key DOWN/UP events through a single FIFO worker.
+
+    Pressing a button immediately dispatches ACTION_DOWN so AAOS handles press,
+    hold, and long-press in real time. Releasing dispatches ACTION_UP strictly
+    after the matching ACTION_DOWN finishes, preventing out-of-order or stuck keys.
+    """
+
+    def __init__(
+        self,
+        executor,
+        get_generation,
+        on_log,
+        on_status,
+        start_worker: bool = True,
+    ) -> None:
+        self._executor = executor
+        self._get_generation = get_generation
+        self._on_log = on_log
+        self._on_status = on_status
+        self._queue: queue.Queue[dict[str, object] | None] = queue.Queue()
+        self._pressed: dict[str, dict[str, object]] = {}
+        self._fallback_modes: dict[int, str] = {}
+        self._skipped_press_ids: set[int] = set()
+        self._fallback_lock = threading.Lock()
+        self._next_press_id = 0
+        self._worker: threading.Thread | None = None
+        if start_worker:
+            self._worker = threading.Thread(target=self._worker_loop, daemon=True)
+            self._worker.start()
+
+    @property
+    def pressed_keys(self) -> tuple[str, ...]:
+        return tuple(self._pressed.keys())
+
+    def is_pressed(self, key: str) -> bool:
+        return key in self._pressed
+
+    def pressed_since(self, key: str) -> float | None:
+        state = self._pressed.get(key)
+        return float(state["pressed_at"]) if state is not None else None
+
+    def press(self, key: str, adb_base: list[str], now: float | None = None) -> bool:
+        """Record a physical key press and enqueue ACTION_DOWN immediately."""
+        if key not in KEY_CODES or key in self._pressed:
+            return False
+        self._next_press_id += 1
+        press_id = self._next_press_id
+        pressed_at = time.monotonic() if now is None else now
+        base_copy = list(adb_base)
+        self._pressed[key] = {
+            "press_id": press_id,
+            "adb_base": base_copy,
+            "pressed_at": pressed_at,
+        }
+        cmd = build_key_event_command(base_copy, key, action="down")
+        label = ACTION_NAMES.get(key, key)
+        self._on_status(f"● Holding {label} (DOWN) — release to send UP")
+        self._on_log(f"\n▶ {label} (DOWN)\n$ {' '.join(cmd)}\n")
+        self._queue.put(
+            {
+                "kind": "down",
+                "press_id": press_id,
+                "key": key,
+                "adb_base": base_copy,
+                "cmd": cmd,
+                "generation": self._get_generation(),
+            }
+        )
+        return True
+
+    def release(
+        self, key: str, now: float | None = None, reason: str | None = None
+    ) -> int | None:
+        """Release a held key and enqueue ACTION_UP strictly behind its ACTION_DOWN."""
+        state = self._pressed.pop(key, None)
+        if state is None:
+            return None
+        released_at = time.monotonic() if now is None else now
+        held_ms = max(0, round((released_at - float(state["pressed_at"])) * 1000))
+        base_copy = list(state["adb_base"])  # type: ignore[arg-type]
+        cmd = build_key_event_command(base_copy, key, action="up")
+        label = ACTION_NAMES.get(key, key)
+        reason_suffix = f", {reason}" if reason else ""
+        self._on_status(f"{label} released (held {held_ms} ms)")
+        self._on_log(f"▶ {label} (UP, held {held_ms} ms{reason_suffix})\n$ {' '.join(cmd)}\n")
+        self._queue.put(
+            {
+                "kind": "up",
+                "press_id": int(state["press_id"]),
+                "key": key,
+                "adb_base": base_copy,
+                "cmd": cmd,
+                "held_ms": held_ms,
+                "generation": self._get_generation(),
+            }
+        )
+        return held_ms
+
+    def release_all(self, now: float | None = None, reason: str | None = None) -> list[str]:
+        """Release every currently held key so none stay stuck down on the device."""
+        released: list[str] = []
+        for key in list(self._pressed.keys()):
+            if self.release(key, now=now, reason=reason) is not None:
+                released.append(key)
+        return released
+
+    def close(self) -> None:
+        self._queue.put(None)
+
+    def _worker_loop(self) -> None:
+        while True:
+            item = self._queue.get()
+            if item is None:
+                break
+            try:
+                self.process_item(item)
+            finally:
+                self._queue.task_done()
+
+    def process_item(self, item: dict[str, object]) -> None:
+        kind = str(item["kind"])
+        press_id = int(item["press_id"])
+        key = str(item["key"])
+        adb_base = list(item["adb_base"])  # type: ignore[arg-type]
+        generation = int(item["generation"])
+
+        if kind == "down":
+            if generation != self._get_generation():
+                with self._fallback_lock:
+                    self._skipped_press_ids.add(press_id)
+                return
+            lines, failed, stopped = self._executor(item["cmd"], 12.0, generation)
+            if stopped:
+                self._on_log("Key down stopped by emergency stop.\n")
+                return
+            if failed:
+                fallback = detect_inject_key_fallback(lines)
+                if fallback is not None:
+                    with self._fallback_lock:
+                        self._fallback_modes[press_id] = fallback
+                    if fallback == "input_keyevent":
+                        self._on_log(
+                            "car_service unavailable on this device; will send input keyevent on release.\n"
+                        )
+                    else:
+                        self._on_log(
+                            "inject-key -a unsupported on this build; will send timed inject-key -t on release.\n"
+                        )
+                    return
+            if lines:
+                self._on_log("\n".join(lines) + "\n")
+            return
+
+        with self._fallback_lock:
+            if press_id in self._skipped_press_ids:
+                self._skipped_press_ids.discard(press_id)
+                return
+            fallback = self._fallback_modes.pop(press_id, None)
+
+        if fallback == "input_keyevent":
+            held_ms = int(item.get("held_ms", 0))
+            is_long = held_ms >= LONG_PRESS_THRESHOLD_MS
+            fallback_cmd = build_key_fallback_command(adb_base, key, long_press=is_long)
+            mode_label = "long press" if is_long else "press"
+            self._on_log(f"Fallback ({mode_label}, {held_ms} ms): $ {' '.join(fallback_cmd)}\n")
+            lines, _, _ = self._executor(fallback_cmd, 12.0, generation)
+            self._on_log(("\n".join(lines) if lines else "OK") + "\n")
+            return
+
+        if fallback == "inject_key_timed":
+            held_ms = max(1, int(item.get("held_ms", 1)))
+            fallback_cmd = build_key_event_command(adb_base, key, down_delay_ms=held_ms)
+            self._on_log(f"Fallback (timed {held_ms} ms): $ {' '.join(fallback_cmd)}\n")
+            timeout = max(12.0, held_ms / 1000 + 8.0)
+            lines, _, _ = self._executor(fallback_cmd, timeout, generation)
+            self._on_log(("\n".join(lines) if lines else "OK") + "\n")
+            return
+
+        lines, _, _ = self._executor(item["cmd"], 12.0, generation)
+        self._on_log(("\n".join(lines) if lines else "OK") + "\n")
+
+
+def resolve_output_dir(raw_path: str, default_dir: Path | None = None) -> Path:
+    """Resolve a user-configured save directory, falling back to Downloads when empty."""
+    cleaned = raw_path.strip()
+    if not cleaned:
+        return default_dir if default_dir is not None else DEFAULT_OUTPUT_DIR
+    return Path(cleaned).expanduser()
+
+
+def select_preferred_serial(
+    devices: list[tuple[str, str]],
+    current_serial: str,
+    last_serial: str = "",
+) -> str | None:
+    """Choose the best ready ('device') serial to auto-select from `adb devices`.
+
+    - Keeps `current_serial` if it is currently connected and ready.
+    - Auto-selects the sole ready device when only one is ready.
+    - When multiple devices are ready, prefers the remembered `last_serial`
+      and otherwise picks the first ready device so ADB commands work right away.
+    - Returns None if no device is in the 'device' state.
+    """
+    ready = [serial for serial, state in devices if state == "device"]
+    if not ready:
+        return None
+    current = current_serial.strip()
+    if current in ready:
+        return current
+    if len(ready) == 1:
+        return ready[0]
+    remembered = last_serial.strip()
+    if remembered in ready:
+        return remembered
+    return ready[0]
+
+
+class AppSettingsStore:
+    """Atomically persisted user preferences (default capture folder, last serial, etc.)."""
+
+    def __init__(self, path: Path, default_output_dir: Path | None = None) -> None:
+        self.path = path
+        self.default_output_dir = default_output_dir if default_output_dir is not None else DEFAULT_OUTPUT_DIR
+        self.output_dir: Path = self.default_output_dir
+        self.last_serial: str = ""
+
+    def load(self) -> list[str]:
+        self.output_dir = self.default_output_dir
+        self.last_serial = ""
+        if not self.path.exists():
+            return []
+        try:
+            payload = json.loads(self.path.read_text(encoding="utf-8"))
+            if not isinstance(payload, dict) or payload.get("version") != SETTINGS_VERSION:
+                raise ValueError("Unsupported settings file version.")
+            raw_dir = payload.get("output_dir", "")
+            if not isinstance(raw_dir, str):
+                raise ValueError("Invalid output_dir setting.")
+            raw_serial = payload.get("last_serial", "")
+            if not isinstance(raw_serial, str):
+                raise ValueError("Invalid last_serial setting.")
+            self.output_dir = resolve_output_dir(raw_dir, self.default_output_dir)
+            self.last_serial = raw_serial.strip()
+            return []
+        except (OSError, json.JSONDecodeError, ValueError) as error:
+            return [f"Could not load settings ({self.path.name}): {error}"]
+
+    def set_output_dir(self, raw_path: str) -> Path:
+        resolved = resolve_output_dir(raw_path, self.default_output_dir)
+        self.output_dir = resolved
+        self.save()
+        return resolved
+
+    def set_last_serial(self, serial: str) -> str:
+        clean = serial.strip()
+        if clean == self.last_serial:
+            return clean
+        self.last_serial = clean
+        self.save()
+        return clean
+
+    def save(self) -> None:
+        payload = {
+            "version": SETTINGS_VERSION,
+            "output_dir": str(self.output_dir),
+            "last_serial": self.last_serial,
+        }
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        temp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                "w", encoding="utf-8", newline="\n", delete=False, dir=self.path.parent, suffix=".tmp"
+            ) as temp_file:
+                json.dump(payload, temp_file, ensure_ascii=False, indent=2)
+                temp_file.write("\n")
+                temp_file.flush()
+                os.fsync(temp_file.fileno())
+                temp_path = Path(temp_file.name)
+            os.replace(temp_path, self.path)
+        finally:
+            if temp_path is not None and temp_path.exists():
+                temp_path.unlink(missing_ok=True)
+
+
+def build_screenrecord_start_command(adb_base: list[str], remote_mp4: str, remote_pid: str) -> list[str]:
+    """Build an adb shell command that records its PID and execs Android screenrecord.
+
+    Passing the script directly to `adb shell` avoids nested `sh -c` argument
+    splitting because `adb shell` joins arguments with spaces before running
+    `/system/bin/sh -c` on the device.
+    """
+    script = f"echo $$ > {remote_pid}; exec screenrecord {remote_mp4}"
+    return list(adb_base) + ["shell", script]
+
+
+def build_screenrecord_stop_command(adb_base: list[str], remote_pid: str) -> list[str]:
+    """Send POSIX SIGINT (-2) inside Android shell so screenrecord writes a valid MP4 moov atom."""
+    script = (
+        f"if [ -f {remote_pid} ]; then kill -2 $(cat {remote_pid}) 2>/dev/null; "
+        "else pkill -2 screenrecord 2>/dev/null; fi"
+    )
+    return list(adb_base) + ["shell", script]
+
+
+def build_logcat_command(adb_base: list[str]) -> list[str]:
+    """Build an adb logcat command that streams timestamped device logs."""
+    return list(adb_base) + ["logcat", "-v", "threadtime"]
+
+
+def is_valid_mp4(path: Path) -> bool:
+    """Return True if path exists and starts with an ISO BMFF 'ftyp' box."""
+    try:
+        if not path.exists() or path.stat().st_size < 12:
+            return False
+        with path.open("rb") as file:
+            header = file.read(12)
+        return len(header) >= 8 and header[4:8] == b"ftyp"
+    except OSError:
+        return False
 
 
 class GestureProfileStore:
@@ -468,14 +912,18 @@ class RotaryControlPanel(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.title("AAOS Rotary Panel")
-        self.geometry("520x680")
-        self.minsize(520, 580)
+        self.geometry("520x710")
+        self.minsize(520, 610)
         # Allow changing only the vertical size. Width stays compact.
         self.resizable(False, True)
 
         self.icons: dict[str, tk.PhotoImage] = {}
+        self.panel_buttons: dict[str, ttk.Button] = {}
+        self.settings_store = AppSettingsStore(SETTINGS_FILE)
+        settings_errors = self.settings_store.load()
         self.adb_path_var = tk.StringVar(value="adb")
         self.serial_var = tk.StringVar(value="")
+        self.output_dir_var = tk.StringVar(value=str(self.settings_store.output_dir))
         self.repeat_var = tk.IntVar(value=1)
         self.delay_ms_var = tk.IntVar(value=80)
         self.always_on_top_var = tk.BooleanVar(value=True)
@@ -483,6 +931,7 @@ class RotaryControlPanel(tk.Tk):
         self.custom_command_var = tk.StringVar(value="")
         self.custom_commands: list[str] = []
         self.command_file_path = self._resolve_command_file_path()
+        self.command_file_name_var = tk.StringVar(value=self.command_file_path.name)
         self.gesture_store = GestureProfileStore(GESTURE_PROFILE_FILE)
         self.replay_stop_event = threading.Event()
         self.replay_process: subprocess.Popen[str] | None = None
@@ -491,19 +940,63 @@ class RotaryControlPanel(tk.Tk):
         self.touch_record_process: subprocess.Popen[str] | None = None
         self.touch_record_lock = threading.Lock()
         self.touch_recording = False
+        self.video_recording = False
+        self.video_record_stop_event = threading.Event()
+        self.video_record_process: subprocess.Popen[str] | None = None
+        self.video_record_lock = threading.Lock()
+        self._video_record_meta: tuple[list[str], str] | None = None
+        self._video_record_started_at: float | None = None
+        self._video_status_after_id: str | None = None
+        self.logcat_recording = False
+        self.logcat_record_stop_event = threading.Event()
+        self.logcat_record_process: subprocess.Popen[str] | None = None
+        self.logcat_record_lock = threading.Lock()
+        self._logcat_record_started_at: float | None = None
+        self._logcat_status_after_id: str | None = None
         self.touch_profile_var = tk.StringVar(value="")
         self.touch_profile_name_var = tk.StringVar(value=datetime.now().strftime("Record %Y-%m-%d %H-%M-%S"))
         self.touch_status_var = tk.StringVar(value="Ready to record touch events from the connected device.")
+        self.replay_speed_var = tk.StringVar(value="1x")
+        self.macro_var = tk.StringVar(value="")
+        self.macros: dict[str, list[str]] = {}
+        self.macro_file_path = APP_DIR / MACRO_FILE
+        self.macro_running = False
+        # Shared emergency-stop plumbing: a generation counter invalidates every
+        # running command/macro worker, and the process set lets STOP ALL
+        # terminate the actual adb subprocesses.
+        self.command_processes: set[subprocess.Popen[str]] = set()
+        self.command_processes_lock = threading.Lock()
+        self.command_stop_generation = 0
+        self.physical_keys = PhysicalKeyController(
+            executor=self._run_tracked_command,
+            get_generation=self._command_generation,
+            on_log=self._append_output_threadsafe,
+            on_status=self._set_status_threadsafe,
+        )
+        self._hold_status_after_id: str | None = None
+        self._held_rotary_key: str | None = None
+        self._rotary_hold_after_id: str | None = None
+        self._rotary_hold_in_flight = 0
+        self._rotary_hold_lock = threading.Lock()
+        self._device_check_in_flight = False
+        self._device_poll_after_id: str | None = None
+        self._last_seen_devices: list[tuple[str, str]] | None = None
 
         profile_errors = self.gesture_store.load()
         self._configure_style()
         self._build_ui()
         self._load_custom_commands(show_log=False)
-        for error in profile_errors:
+        self._load_macros(show_log=False)
+        for error in settings_errors + profile_errors:
             self._append_output(error + "\n")
         self._apply_window_mode()
-        self.bind("<Escape>", lambda _: self._on_close())
+        # Esc is the emergency stop, not "close app", so a stray keypress can
+        # never dismiss the panel by accident.
+        self.bind("<Escape>", lambda _: self.emergency_stop())
+        self.bind("<FocusOut>", self._on_window_focus_out)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+        # Automatically detect and connect to attached ADB devices right on startup.
+        self.after(150, self._startup_device_check)
 
     def _configure_style(self) -> None:
         self.configure(bg="#151515")
@@ -527,6 +1020,12 @@ class RotaryControlPanel(tk.Tk):
         )
         style.configure("TButton", font=("Segoe UI", 8, "bold"), padding=4)
         style.configure("Icon.TButton", padding=3)
+        style.configure("Held.TButton", padding=3, background="#355d96", foreground="#ffffff")
+        style.map(
+            "Held.TButton",
+            background=[("active", "#3f6eb0"), ("pressed", "#355d96")],
+            foreground=[("active", "#ffffff"), ("pressed", "#ffffff")],
+        )
         style.configure("TEntry", padding=3)
         style.configure("TSpinbox", padding=3)
         style.configure("TCombobox", padding=3)
@@ -537,8 +1036,27 @@ class RotaryControlPanel(tk.Tk):
         root = ttk.Frame(self, padding=10)
         root.pack(fill="both", expand=True)
 
-        title = ttk.Label(root, text="AAOS Rotary Panel", style="Title.TLabel")
-        title.pack(anchor="w")
+        header = ttk.Frame(root)
+        header.pack(fill="x")
+        title = ttk.Label(header, text="AAOS Rotary Panel", style="Title.TLabel")
+        title.pack(side="left")
+        # A plain tk.Button (not ttk) so the stop control can have an
+        # unmistakable red background.
+        self.stop_all_button = tk.Button(
+            header,
+            text="■ STOP ALL (Esc)",
+            command=self.emergency_stop,
+            bg="#7a1414",
+            fg="#ffffff",
+            activebackground="#a51d1d",
+            activeforeground="#ffffff",
+            relief="flat",
+            padx=10,
+            pady=2,
+            font=("Segoe UI", 8, "bold"),
+            cursor="hand2",
+        )
+        self.stop_all_button.pack(side="right")
 
         hint = ttk.Label(
             root,
@@ -554,7 +1072,13 @@ class RotaryControlPanel(tk.Tk):
         ttk.Entry(config, textvariable=self.adb_path_var, width=18).grid(row=0, column=1, sticky="ew", padx=(0, 8), pady=2)
 
         ttk.Label(config, text="Serial", style="Panel.TLabel").grid(row=0, column=2, sticky="w", padx=(0, 5), pady=2)
-        ttk.Entry(config, textvariable=self.serial_var, width=18).grid(row=0, column=3, sticky="ew", padx=(0, 8), pady=2)
+        # Editable combobox: values are filled by "Check devices", but a serial
+        # can still be typed by hand.
+        self.serial_combo = ttk.Combobox(config, textvariable=self.serial_var, width=18)
+        self.serial_combo.grid(row=0, column=3, sticky="ew", padx=(0, 8), pady=2)
+        self.serial_combo.bind("<<ComboboxSelected>>", lambda _: self._remember_selected_serial())
+        self.serial_combo.bind("<Return>", lambda _: self._remember_selected_serial())
+        self.serial_combo.bind("<FocusOut>", lambda _: self._remember_selected_serial())
 
         ttk.Button(config, text="Check devices", command=self.check_devices).grid(row=0, column=4, sticky="ew", pady=2)
 
@@ -572,6 +1096,21 @@ class RotaryControlPanel(tk.Tk):
             style="Panel.TCheckbutton",
         ).grid(row=1, column=4, sticky="w", pady=2)
 
+        ttk.Label(config, text="Save to", style="Panel.TLabel").grid(row=2, column=0, sticky="w", padx=(0, 5), pady=(4, 2))
+        self.output_dir_entry = ttk.Entry(config, textvariable=self.output_dir_var)
+        self.output_dir_entry.grid(row=2, column=1, columnspan=3, sticky="ew", padx=(0, 8), pady=(4, 2))
+        self.output_dir_entry.bind("<Return>", lambda _: self._commit_output_dir_entry())
+        self.output_dir_entry.bind("<FocusOut>", lambda _: self._commit_output_dir_entry())
+
+        output_actions = ttk.Frame(config, style="Panel.TFrame")
+        output_actions.grid(row=2, column=4, sticky="ew", pady=(4, 2))
+        browse_button = ttk.Button(output_actions, text="Browse…", command=self.choose_output_dir, width=7)
+        browse_button.pack(side="left", fill="x", expand=True, padx=(0, 3))
+        self._add_tooltip(browse_button, "Choose default folder for screenshots, videos, and logcat files")
+        open_dir_button = ttk.Button(output_actions, text="Open", command=self.open_output_dir, width=5)
+        open_dir_button.pack(side="left")
+        self._add_tooltip(open_dir_button, "Open the default save folder")
+
         config.columnconfigure(1, weight=1)
         config.columnconfigure(3, weight=1)
 
@@ -584,9 +1123,21 @@ class RotaryControlPanel(tk.Tk):
             control.rowconfigure(r, minsize=50)
 
         # Compact physical layout:
-        #                 tilt up | screenshot
-        # rotate left | tilt left | enter | tilt right | rotate right
-        # back                  | tilt down | home
+        # Log         | Video     | tilt up   | screenshot
+        # rotate left | tilt left | enter     | tilt right | rotate right
+        #             | back      | tilt down | home
+        self.logcat_record_button = ttk.Button(
+            control, text="Log", style="Icon.TButton", command=self.toggle_logcat_recording
+        )
+        self.logcat_record_button.grid(row=0, column=0, sticky="nsew", padx=3, pady=3)
+        self.logcat_record_button.configure(width=4)
+        self._add_tooltip(self.logcat_record_button, "Record device logcat (.txt) to the default save folder")
+        self.video_record_button = ttk.Button(
+            control, text="Video", style="Icon.TButton", command=self.toggle_video_recording
+        )
+        self.video_record_button.grid(row=0, column=1, sticky="nsew", padx=3, pady=3)
+        self.video_record_button.configure(width=4)
+        self._add_tooltip(self.video_record_button, "Record device screen video (.mp4) to the default save folder")
         self._add_icon_button(control, "tilt_up", 0, 2)
         self._add_icon_button(control, "screenshot", 0, 3)
         self._add_icon_button(control, "rotate_left", 1, 0)
@@ -604,11 +1155,11 @@ class RotaryControlPanel(tk.Tk):
         ttk.Label(custom, text="Command file", style="Panel.TLabel").grid(row=0, column=0, sticky="w", padx=(0, 5), pady=2)
         ttk.Label(
             custom,
-            textvariable=tk.StringVar(value=self.command_file_path.name),
+            textvariable=self.command_file_name_var,
             style="Panel.TLabel",
         ).grid(row=0, column=1, sticky="w", pady=2)
 
-        ttk.Button(custom, text="Reload", command=lambda: self._load_custom_commands(show_log=True)).grid(
+        ttk.Button(custom, text="Reload", command=self._reload_command_files).grid(
             row=0, column=2, sticky="ew", padx=(8, 4), pady=2
         )
         ttk.Button(custom, text="Run", command=self.run_selected_custom_command).grid(
@@ -623,6 +1174,12 @@ class RotaryControlPanel(tk.Tk):
             width=52,
         )
         self.custom_command_combo.grid(row=1, column=0, columnspan=4, sticky="ew", pady=(3, 2))
+
+        ttk.Label(custom, text="Macro", style="Panel.TLabel").grid(row=2, column=0, sticky="w", padx=(0, 5), pady=(8, 2))
+        self.macro_combo = ttk.Combobox(custom, textvariable=self.macro_var, values=[], state="readonly")
+        self.macro_combo.grid(row=2, column=1, columnspan=2, sticky="ew", pady=(8, 2))
+        self.macro_run_button = ttk.Button(custom, text="Run macro", command=self.run_selected_macro)
+        self.macro_run_button.grid(row=2, column=3, sticky="ew", pady=(8, 2))
         custom.columnconfigure(1, weight=1)
 
         gesture_panel = ttk.Frame(root, style="Panel.TFrame", padding=7)
@@ -650,9 +1207,14 @@ class RotaryControlPanel(tk.Tk):
         self.touch_record_button.grid(row=1, column=3, padx=2, pady=(5, 0))
         self.touch_stop_button = ttk.Button(gesture_panel, text="■ Stop", command=self.stop_touch_recording, state="disabled")
         self.touch_stop_button.grid(row=1, column=4, padx=(2, 0), pady=(5, 0))
-        ttk.Label(gesture_panel, textvariable=self.touch_status_var, style="Panel.TLabel", wraplength=455).grid(
-            row=2, column=0, columnspan=5, sticky="w", pady=(6, 0)
+        ttk.Label(gesture_panel, textvariable=self.touch_status_var, style="Panel.TLabel", wraplength=330).grid(
+            row=2, column=0, columnspan=3, sticky="w", pady=(6, 0)
         )
+        ttk.Label(gesture_panel, text="Speed", style="Panel.TLabel").grid(row=2, column=3, sticky="e", padx=(8, 4), pady=(6, 0))
+        self.replay_speed_combo = ttk.Combobox(
+            gesture_panel, textvariable=self.replay_speed_var, values=REPLAY_SPEEDS, state="readonly", width=5
+        )
+        self.replay_speed_combo.grid(row=2, column=4, sticky="w", pady=(6, 0))
         gesture_panel.columnconfigure(1, weight=1)
         self._refresh_touch_profile_combo()
 
@@ -684,7 +1246,7 @@ class RotaryControlPanel(tk.Tk):
         bottom_bar.pack(fill="x", pady=(5, 0))
         ttk.Label(
             bottom_bar,
-            text="Edit comands.txt, click Reload, choose a command, then Run.",
+            text="Edit comands.txt / macros.txt, click Reload, then run. Esc = STOP ALL.",
             style="Hint.TLabel",
         ).pack(side="left")
         ttk.Sizegrip(bottom_bar).pack(side="right", anchor="se")
@@ -692,9 +1254,37 @@ class RotaryControlPanel(tk.Tk):
         self._append_output("Ready. Connect an AAOS emulator/device, then click a button.\n")
 
     def _on_close(self) -> None:
-        self.stop_touch_recording(silent=True)
-        self.stop_gesture_replay(silent=True)
+        self._cancel_device_poll()
+        self.emergency_stop(log=False)
+        self.physical_keys.close()
         self.destroy()
+
+    def _on_window_focus_out(self, event: tk.Event) -> None:
+        if event.widget is self:
+            self._release_all_held_buttons(reason="focus lost")
+
+    def emergency_stop(self, log: bool = True) -> None:
+        """Immediately stop every running command, macro, replay, recording and screen refresh."""
+        self._stop_rotary_hold()
+        with self.command_processes_lock:
+            self.command_stop_generation += 1
+            processes = list(self.command_processes)
+        for process in processes:
+            if process.poll() is None:
+                try:
+                    process.terminate()
+                except OSError:
+                    pass
+        # Release any currently held physical buttons using the new generation
+        # so the Android device never stays stuck with a key held down.
+        self._release_all_held_buttons(reason="emergency stop" if log else "window closed")
+        self.stop_gesture_replay(silent=True)
+        self.stop_touch_recording(silent=True)
+        self.stop_video_recording(silent=True)
+        self.stop_logcat_recording(silent=True)
+        if log:
+            self._append_output("■ EMERGENCY STOP — every running action was stopped.\n")
+            self.last_command_var.set("Emergency stop")
 
     def _refresh_touch_profile_combo(self, selected: str | None = None) -> None:
         names = sorted(self.gesture_store.profiles, key=str.casefold)
@@ -1002,6 +1592,12 @@ class RotaryControlPanel(tk.Tk):
             f"Recorded touch profile '{name}' with {len(gestures)} command(s):\n{command_lines}\n"
         )
 
+    def _selected_replay_speed(self) -> float:
+        try:
+            return float(self.replay_speed_var.get().rstrip("x"))
+        except ValueError:
+            return 1.0
+
     def replay_saved_touch_profile(self) -> None:
         name = self.touch_profile_var.get()
         profile = self.gesture_store.profiles.get(name)
@@ -1013,6 +1609,41 @@ class RotaryControlPanel(tk.Tk):
             self.touch_status_var.set("The selected profile contains no commands.")
             return
         expected_size = (int(profile["screen_width"]), int(profile["screen_height"]))
+
+        # Dry-run preview: show the full plan, then let the user replay at the
+        # selected speed, at a slow 0.25x pace, or not at all.
+        speed = self._selected_replay_speed()
+        total_ms = max(int(g["offset_ms"]) + int(g.get("duration_ms", 1)) for g in gestures)
+        preview = gestures[:50]
+        plan_lines = "\n".join(
+            f"  {int(gesture['offset_ms']) / 1000:8.3f}s  [{gesture['type']}]  {gesture.get('command', '')}"
+            for gesture in preview
+        )
+        if len(gestures) > len(preview):
+            plan_lines += f"\n  … {len(gestures) - len(preview)} more command(s) in {GESTURE_PROFILE_FILE.name}"
+        self._append_output(
+            f"Replay plan for '{name}': {len(gestures)} command(s), "
+            f"about {total_ms / 1000:.1f}s at {speed}x:\n{plan_lines}\n"
+        )
+
+        message = (
+            f"Replay '{name}' on the connected device?\n\n"
+            f"{len(gestures)} command(s), about {total_ms / 1000:.1f}s at {speed}x.\n"
+            f"Recorded on a {expected_size[0]}×{expected_size[1]} screen; replay is cancelled "
+            "if the current screen size differs.\n\n"
+            f"Yes — replay at {speed}x\n"
+            "No — dry run at 0.25x (slow, easier to follow)\n"
+            "Cancel — do nothing"
+        )
+        choice = messagebox.askyesnocancel("Replay touch profile?", message, parent=self)
+        if choice is None:
+            self.touch_status_var.set("Replay cancelled.")
+            return
+        if not choice:
+            speed = 0.25
+            self.replay_speed_var.set("0.25x")
+            self._append_output("Dry run: replaying at 0.25x.\n")
+
         self.replay_stop_event.clear()
         self.touch_record_button.configure(state="disabled")
         self.touch_replay_button.configure(state="disabled")
@@ -1020,7 +1651,7 @@ class RotaryControlPanel(tk.Tk):
         self.touch_status_var.set("Safety check: verifying the connected device and screen size…")
         threading.Thread(
             target=self._touch_replay_worker,
-            args=(name, expected_size, gestures, self._adb_base()),
+            args=(name, expected_size, gestures, self._adb_base(), speed),
             daemon=True,
         ).start()
 
@@ -1030,6 +1661,7 @@ class RotaryControlPanel(tk.Tk):
         expected_size: tuple[int, int],
         gestures: list[dict[str, object]],
         adb_base: list[str],
+        speed: float = 1.0,
     ) -> None:
         temp_path = Path(tempfile.gettempdir()) / f"ccp_touch_replay_{os.getpid()}_{threading.get_ident()}.png"
         remote_path = f"/data/local/tmp/ccp_touch_replay_{os.getpid()}_{threading.get_ident()}.png"
@@ -1050,12 +1682,13 @@ class RotaryControlPanel(tk.Tk):
             return
         started = time.monotonic()
         for index, gesture in enumerate(gestures, start=1):
-            target = started + int(gesture["offset_ms"]) / 1000
+            target = started + (int(gesture["offset_ms"]) / speed) / 1000
             if self.replay_stop_event.wait(max(0.0, target - time.monotonic())):
                 self.after(0, lambda: self._finish_touch_replay("Touch replay stopped."))
                 return
+            scaled_duration = max(1, round(int(gesture.get("duration_ms", 1)) / speed))
             success, error = self._run_replay_process(
-                self._gesture_adb_command(adb_base, gesture), int(gesture.get("duration_ms", 1)) + 12_000
+                self._gesture_adb_command(adb_base, gesture, scaled_duration), scaled_duration + 12_000
             )
             if not success:
                 message = "Touch replay stopped." if self.replay_stop_event.is_set() else f"Replay failed at command {index}: {error}"
@@ -1118,9 +1751,14 @@ class RotaryControlPanel(tk.Tk):
             self.touch_status_var.set("Stopping touch replay…")
 
     @staticmethod
-    def _gesture_adb_command(adb_base: list[str], gesture: dict[str, object]) -> list[str]:
+    def _gesture_adb_command(
+        adb_base: list[str], gesture: dict[str, object], duration_override: int | None = None
+    ) -> list[str]:
         kind = str(gesture["type"])
-        duration = max(1, int(gesture.get("duration_ms", 1)))
+        if duration_override is not None:
+            duration = max(1, int(duration_override))
+        else:
+            duration = max(1, int(gesture.get("duration_ms", 1)))
         if kind == "tap":
             return adb_base + ["shell", "input", "touchscreen", "tap", str(gesture["x"]), str(gesture["y"])]
         if kind == "double_tap":
@@ -1205,21 +1843,28 @@ class RotaryControlPanel(tk.Tk):
     def _add_icon_button(self, parent: ttk.Frame, key: str, row: int, column: int) -> None:
         icon = self._load_icon(key)
 
+        button_kwargs: dict[str, object] = {
+            "text": "" if icon else ACTION_NAMES[key],
+            "image": icon,
+            "compound": "center" if icon else "none",
+            "style": "Icon.TButton",
+        }
         if key == "screenshot":
-            command = self.take_screenshot
-        else:
-            command = lambda k=key: self.send_rotary_command(k)
+            button_kwargs["command"] = self.take_screenshot
 
-        button = ttk.Button(
-            parent,
-            text="" if icon else ACTION_NAMES[key],
-            image=icon,
-            compound="center" if icon else "none",
-            style="Icon.TButton",
-            command=command,
-        )
+        button = ttk.Button(parent, **button_kwargs)
         button.grid(row=row, column=column, sticky="nsew", padx=3, pady=3, ipadx=0, ipady=0)
         button.configure(width=4)
+        self.panel_buttons[key] = button
+
+        if key in KEY_CODES or key in ROTARY_KEYS:
+            button.bind("<ButtonPress-1>", lambda _e, k=key: self._on_panel_button_press(k))
+            button.bind("<ButtonRelease-1>", lambda _e, k=key: self._on_panel_button_release(k))
+            button.bind("<KeyPress-space>", lambda _e, k=key: self._on_panel_button_press(k))
+            button.bind("<KeyRelease-space>", lambda _e, k=key: self._on_panel_button_release(k))
+            button.bind("<KeyPress-Return>", lambda _e, k=key: self._on_panel_button_press(k))
+            button.bind("<KeyRelease-Return>", lambda _e, k=key: self._on_panel_button_release(k))
+
         self._add_tooltip(button, TOOLTIPS[key])
 
     def _add_tooltip(self, widget: tk.Widget, text: str) -> None:
@@ -1247,8 +1892,9 @@ class RotaryControlPanel(tk.Tk):
                 window.destroy()
                 tooltip["window"] = None
 
-        widget.bind("<Enter>", show)
-        widget.bind("<Leave>", hide)
+        widget.bind("<Enter>", show, add="+")
+        widget.bind("<Leave>", hide, add="+")
+        widget.bind("<ButtonPress>", hide, add="+")
 
     def _adb_base(self) -> list[str]:
         adb = self.adb_path_var.get().strip() or "adb"
@@ -1274,6 +1920,7 @@ class RotaryControlPanel(tk.Tk):
 
     def _load_custom_commands(self, show_log: bool) -> None:
         self.command_file_path = self._resolve_command_file_path()
+        self.command_file_name_var.set(self.command_file_path.name)
         try:
             self._ensure_command_file()
             lines = self.command_file_path.read_text(encoding="utf-8").splitlines()
@@ -1336,35 +1983,883 @@ class RotaryControlPanel(tk.Tk):
             self._append_output(str(error) + "\n")
             return
 
+        if not self._confirm_risky_command(cmd):
+            return
         self._run_command_async(cmd, f"Custom: {command_line}", repeat=1, delay_ms=0, timeout=45)
 
-    def check_devices(self) -> None:
+    def _confirm_risky_command(self, cmd: list[str]) -> bool:
+        """Ask before destructive commands; log a caution for disruptive ones."""
+        level, patterns = assess_command_risk(cmd)
+        if level == "none":
+            return True
+        unique = ", ".join(sorted(set(patterns)))
+        if level == "high":
+            message = (
+                f"This command matched dangerous pattern(s): {unique}\n\n"
+                f"{' '.join(cmd)}\n\n"
+                "It may delete data or put the device in a state that is hard to undo.\n"
+                "Run it anyway?"
+            )
+            if not messagebox.askokcancel("Dangerous command", message, icon="warning", parent=self):
+                self._append_output(f"Cancelled for safety (matched: {unique}).\n")
+                return False
+            return True
+        self._append_output(f"⚠ Caution: matched disruptive pattern(s): {unique}. Running anyway.\n")
+        return True
+
+    @staticmethod
+    def parse_macro_line(line: str) -> tuple[str, list[str]] | None:
+        """Parse a 'Name :: step ;; wait 500 ;; step' line into (name, steps)."""
+        if not line.strip() or line.lstrip().startswith("#"):
+            return None
+        if "::" not in line:
+            raise ValueError(f"Macro line is missing the '::' separator: {line.strip()}")
+        name, _, rest = line.partition("::")
+        name = " ".join(name.strip().split())
+        steps = [part.strip() for part in rest.split(";;") if part.strip()]
+        if not name:
+            raise ValueError("A macro name is empty.")
+        if not steps:
+            raise ValueError(f"Macro '{name}' has no steps.")
+        return name, steps
+
+    @staticmethod
+    def parse_macro_wait(step: str) -> int | None:
+        """Return the milliseconds of a 'wait <ms>' macro step, or None."""
+        parts = step.split()
+        if not parts or parts[0].lower() != "wait":
+            return None
+        if len(parts) != 2 or not parts[1].isdigit():
+            raise ValueError(f"Invalid wait step '{step}'. Use 'wait <milliseconds>'.")
+        return int(parts[1])
+
+    def _load_macros(self, show_log: bool) -> None:
+        try:
+            if not self.macro_file_path.exists():
+                self.macro_file_path.write_text(SAMPLE_MACROS_TEXT, encoding="utf-8")
+            macros: dict[str, list[str]] = {}
+            errors: list[str] = []
+            for line in self.macro_file_path.read_text(encoding="utf-8").splitlines():
+                try:
+                    parsed = self.parse_macro_line(line)
+                except ValueError as error:
+                    errors.append(f"{MACRO_FILE}: {error}")
+                    continue
+                if parsed is None:
+                    continue
+                name, steps = parsed
+                if name in macros:
+                    errors.append(f"{MACRO_FILE}: duplicate macro '{name}', the last definition wins.")
+                macros[name] = steps
+            self.macros = macros
+            self.macro_combo.configure(values=list(macros))
+            if self.macro_var.get().strip() not in macros:
+                self.macro_var.set(next(iter(macros), ""))
+            if show_log:
+                self._append_output(f"Loaded {len(macros)} macro(s) from {MACRO_FILE}.\n")
+                for error in errors:
+                    self._append_output(error + "\n")
+        except OSError as error:
+            self.macros = {}
+            self.macro_combo.configure(values=[])
+            self.macro_var.set("")
+            if show_log:
+                self._append_output(f"Failed to read {MACRO_FILE}: {error}\n")
+
+    def _reload_command_files(self) -> None:
+        self._load_custom_commands(show_log=True)
+        self._load_macros(show_log=True)
+
+    def run_selected_macro(self) -> None:
+        name = self.macro_var.get()
+        steps = self.macros.get(name)
+        if not steps:
+            self._append_output(f"No macro selected. Edit {MACRO_FILE}, then click Reload.\n")
+            return
+        if self.macro_running:
+            self._append_output("A macro is already running. Use STOP ALL (Esc) to stop it first.\n")
+            return
+
+        # Build every step on the UI thread so macro workers never touch widgets.
+        plan: list[tuple[str, list[str] | None, int]] = []  # (step text, built command, wait ms)
+        try:
+            for step in steps:
+                wait_ms = self.parse_macro_wait(step)
+                if wait_ms is not None:
+                    plan.append((step, None, wait_ms))
+                else:
+                    plan.append((step, self._build_custom_command(step), 0))
+        except ValueError as error:
+            self._append_output(f"Macro '{name}' could not start: {error}\n")
+            return
+
+        dangerous = [
+            (index, step)
+            for index, (step, cmd, _) in enumerate(plan, start=1)
+            if cmd is not None and assess_command_risk(cmd)[0] == "high"
+        ]
+        if dangerous:
+            listing = "\n".join(f"  {index}. {step}" for index, step in dangerous)
+            message = (
+                f"Macro '{name}' contains dangerous step(s):\n\n{listing}\n\n"
+                "They may delete data or put the device in a state that is hard to undo.\n"
+                "Run the macro anyway?"
+            )
+            if not messagebox.askokcancel("Dangerous macro steps", message, icon="warning", parent=self):
+                self._append_output(f"Cancelled macro '{name}' for safety.\n")
+                return
+        for index, (step, cmd, _) in enumerate(plan, start=1):
+            if cmd is not None and assess_command_risk(cmd)[0] == "medium":
+                self._append_output(f"⚠ Caution: macro step {index} is disruptive: {step}\n")
+
+        self.macro_running = True
+        self.macro_run_button.configure(state="disabled")
+        self._append_output(f"\n▶ Macro: {name} ({len(plan)} step(s))\n")
+        threading.Thread(target=self._macro_worker, args=(name, plan), daemon=True).start()
+
+    def _macro_worker(self, name: str, plan: list[tuple[str, list[str] | None, int]]) -> None:
+        outputs: list[str] = []
+        generation = self._command_generation()
+        total = len(plan)
+        stopped_message = f"Macro '{name}' stopped by emergency stop."
+        for index, (step, cmd, wait_ms) in enumerate(plan, start=1):
+            if generation != self.command_stop_generation:
+                outputs.append(stopped_message)
+                break
+            if cmd is None:
+                deadline = time.monotonic() + wait_ms / 1000
+                while time.monotonic() < deadline and generation == self.command_stop_generation:
+                    time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+                if generation != self.command_stop_generation:
+                    outputs.append(stopped_message)
+                    break
+                continue
+            outputs.append(f"[{index}/{total}] $ {step}")
+            lines, failed, stopped = self._run_tracked_command(cmd, 45, generation)
+            outputs.extend(lines)
+            if stopped:
+                outputs.append(stopped_message)
+                break
+            if failed:
+                outputs.append(f"Macro '{name}' aborted at step {index}.")
+                break
+        else:
+            outputs.append(f"Macro '{name}' finished.")
+
+        def finish() -> None:
+            self.macro_running = False
+            self.macro_run_button.configure(state="normal")
+            self._append_output("\n".join(outputs) + "\n")
+
+        self.after(0, finish)
+
+    @staticmethod
+    def _parse_adb_devices(output: str) -> list[tuple[str, str]]:
+        """Parse `adb devices` output into (serial, state) pairs.
+
+        Lines that are not a serial followed by a state (header, daemon notes)
+        are ignored.
+        """
+        devices: list[tuple[str, str]] = []
+        for line in output.splitlines():
+            line = line.strip()
+            if not line or line.startswith("List of devices") or line.startswith("*"):
+                continue
+            parts = line.split()
+            if len(parts) >= 2:
+                devices.append((parts[0], parts[1]))
+        return devices
+
+    def _remember_selected_serial(self) -> None:
+        serial = self.serial_var.get().strip()
+        if not serial:
+            return
+        try:
+            self.settings_store.set_last_serial(serial)
+        except OSError:
+            pass
+
+    def _startup_device_check(self) -> None:
+        self.last_command_var.set("Detecting connected ADB device…")
+        self.check_devices(auto=True)
+        self._schedule_device_poll()
+
+    def _schedule_device_poll(self) -> None:
+        self._cancel_device_poll()
+        self._device_poll_after_id = self.after(DEVICE_AUTO_POLL_INTERVAL_MS, self._device_poll_tick)
+
+    def _cancel_device_poll(self) -> None:
+        if self._device_poll_after_id is not None:
+            try:
+                self.after_cancel(self._device_poll_after_id)
+            except tk.TclError:
+                pass
+            self._device_poll_after_id = None
+
+    def _device_poll_tick(self) -> None:
+        self._device_poll_after_id = None
+        if not self._device_check_in_flight:
+            self.check_devices(auto=True)
+        self._schedule_device_poll()
+
+    def _can_update_idle_status(self) -> bool:
+        return (
+            not self.video_recording
+            and not self.logcat_recording
+            and not self.touch_recording
+            and not self.macro_running
+            and not self.physical_keys.pressed_keys
+            and self._held_rotary_key is None
+        )
+
+    def check_devices(self, auto: bool = False) -> None:
+        if auto and self._device_check_in_flight:
+            return
+        self._device_check_in_flight = True
         cmd = [self.adb_path_var.get().strip() or "adb", "devices"]
-        self._run_command_async(cmd, "Check devices", repeat=1, delay_ms=0)
+        if not auto:
+            self.last_command_var.set(" ".join(cmd))
+            self._append_output(f"\n▶ Check devices\n$ {' '.join(cmd)}\n")
+        threading.Thread(target=self._devices_worker, args=(cmd, auto), daemon=True).start()
+
+    def _devices_worker(self, cmd: list[str], auto: bool = False) -> None:
+        try:
+            completed = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=15,
+                check=False,
+                **subprocess_no_window_options(),
+            )
+        except FileNotFoundError:
+            def on_missing() -> None:
+                self._device_check_in_flight = False
+                if not auto or self._last_seen_devices is None:
+                    self._last_seen_devices = []
+                    self._append_output("adb not found. Set the full adb path or add adb to PATH.\n")
+                    if self._can_update_idle_status():
+                        self.last_command_var.set("adb not found")
+
+            try:
+                self.after(0, on_missing)
+            except tk.TclError:
+                pass
+            return
+        except subprocess.TimeoutExpired:
+            def on_timeout() -> None:
+                self._device_check_in_flight = False
+                if not auto:
+                    self._append_output("adb devices timed out.\n")
+
+            try:
+                self.after(0, on_timeout)
+            except tk.TclError:
+                pass
+            return
+        except OSError as error:
+            def on_error(err: OSError = error) -> None:
+                self._device_check_in_flight = False
+                if not auto:
+                    self._append_output(f"adb devices failed: {err}\n")
+
+            try:
+                self.after(0, on_error)
+            except tk.TclError:
+                pass
+            return
+
+        devices = self._parse_adb_devices(completed.stdout)
+        lines = [f"{serial:<32} {state}" for serial, state in devices]
+        if completed.stderr.strip():
+            lines.append(completed.stderr.strip())
+        if not lines:
+            lines = ["No devices found."]
+        ready = [serial for serial, state in devices if state == "device"]
+
+        def apply() -> None:
+            self._device_check_in_flight = False
+            first_scan = self._last_seen_devices is None
+            changed = devices != self._last_seen_devices
+            self._last_seen_devices = list(devices)
+
+            self.serial_combo.configure(values=[serial for serial, _ in devices])
+            current_serial = self.serial_var.get().strip()
+            preferred = select_preferred_serial(devices, current_serial, self.settings_store.last_serial)
+            serial_changed = preferred is not None and preferred != current_serial
+            if serial_changed and preferred is not None:
+                self.serial_var.set(preferred)
+                try:
+                    self.settings_store.set_last_serial(preferred)
+                except OSError:
+                    pass
+
+            if not auto:
+                if serial_changed and preferred is not None:
+                    self._append_output(f"Serial set to '{preferred}'.\n")
+                self._append_output("\n".join(lines) + "\n")
+                if devices and not ready:
+                    self._append_output(
+                        "No device is in the 'device' state: accept the USB debugging prompt "
+                        "(unauthorized) or reconnect the device (offline).\n"
+                    )
+                if preferred is not None and self._can_update_idle_status():
+                    self.last_command_var.set(f"Connected: {preferred}")
+                return
+
+            # Auto-detect mode: only log when device status actually changes or on startup.
+            if not changed and not first_scan:
+                return
+            if preferred is not None:
+                if serial_changed or first_scan:
+                    extra = f" ({len(ready)} ready)" if len(ready) > 1 else ""
+                    self._append_output(f"Auto-connected to device '{preferred}'{extra}.\n")
+                if self._can_update_idle_status():
+                    self.last_command_var.set(f"Connected: {preferred}")
+            elif devices:
+                self._append_output("\n".join(lines) + "\n")
+                self._append_output(
+                    "No device is in the 'device' state: accept the USB debugging prompt "
+                    "(unauthorized) or reconnect the device (offline).\n"
+                )
+                if self._can_update_idle_status():
+                    self.last_command_var.set("Device not ready (unauthorized/offline)")
+            else:
+                if not first_scan:
+                    self._append_output("Device disconnected. Waiting for an ADB device…\n")
+                if self._can_update_idle_status():
+                    self.last_command_var.set("Waiting for ADB device…")
+
+        try:
+            self.after(0, apply)
+        except tk.TclError:
+            pass
+
+    def _read_repeat(self) -> int:
+        try:
+            return max(1, int(self.repeat_var.get()))
+        except (tk.TclError, ValueError):
+            return 1
+
+    def _read_delay_ms(self) -> int:
+        try:
+            return max(0, int(self.delay_ms_var.get()))
+        except (tk.TclError, ValueError):
+            return 0
+
+    def _set_button_held_style(self, key: str, held: bool) -> None:
+        button = self.panel_buttons.get(key)
+        if button is not None:
+            try:
+                button.configure(style="Held.TButton" if held else "Icon.TButton")
+            except tk.TclError:
+                pass
+
+    def _on_panel_button_press(self, key: str) -> None:
+        if self._read_repeat() > 1:
+            self.send_rotary_command(key)
+            return
+
+        if key in KEY_CODES:
+            if self.physical_keys.press(key, self._adb_base()):
+                self._set_button_held_style(key, True)
+                self._schedule_hold_status_tick()
+            return
+
+        if key in ROTARY_KEYS:
+            if self._held_rotary_key == key:
+                return
+            self._stop_rotary_hold()
+            self._held_rotary_key = key
+            self._set_button_held_style(key, True)
+            self._dispatch_rotary_hold_step(key)
+            self._rotary_hold_after_id = self.after(
+                ROTARY_HOLD_INITIAL_DELAY_MS,
+                lambda k=key: self._rotary_hold_tick(k),
+            )
+
+    def _on_panel_button_release(self, key: str) -> None:
+        if key in KEY_CODES:
+            if self.physical_keys.release(key) is not None:
+                self._set_button_held_style(key, False)
+                if not self.physical_keys.pressed_keys:
+                    self._cancel_hold_status_tick()
+            return
+
+        if key in ROTARY_KEYS and self._held_rotary_key == key:
+            self._stop_rotary_hold()
+
+    def _release_all_held_buttons(self, reason: str | None = None) -> None:
+        self._stop_rotary_hold()
+        released = self.physical_keys.release_all(reason=reason)
+        for key in released:
+            self._set_button_held_style(key, False)
+        self._cancel_hold_status_tick()
+
+    def _schedule_hold_status_tick(self) -> None:
+        if self._hold_status_after_id is not None:
+            return
+        self._hold_status_after_id = self.after(100, self._update_hold_status_tick)
+
+    def _cancel_hold_status_tick(self) -> None:
+        if self._hold_status_after_id is not None:
+            try:
+                self.after_cancel(self._hold_status_after_id)
+            except tk.TclError:
+                pass
+            self._hold_status_after_id = None
+
+    def _update_hold_status_tick(self) -> None:
+        self._hold_status_after_id = None
+        keys = self.physical_keys.pressed_keys
+        if not keys:
+            return
+        now = time.monotonic()
+        parts: list[str] = []
+        for key in keys:
+            started = self.physical_keys.pressed_since(key)
+            elapsed_ms = max(0, round((now - started) * 1000)) if started is not None else 0
+            tag = " — long press" if elapsed_ms >= LONG_PRESS_THRESHOLD_MS else ""
+            parts.append(f"{ACTION_NAMES.get(key, key)} ({elapsed_ms / 1000:.1f}s{tag})")
+        self.last_command_var.set(f"● Holding {', '.join(parts)} — release to send UP")
+        self._hold_status_after_id = self.after(100, self._update_hold_status_tick)
+
+    def _stop_rotary_hold(self) -> None:
+        if self._rotary_hold_after_id is not None:
+            try:
+                self.after_cancel(self._rotary_hold_after_id)
+            except tk.TclError:
+                pass
+            self._rotary_hold_after_id = None
+        if self._held_rotary_key is not None:
+            self._set_button_held_style(self._held_rotary_key, False)
+            self._held_rotary_key = None
+
+    def _rotary_hold_tick(self, key: str) -> None:
+        self._rotary_hold_after_id = None
+        if self._held_rotary_key != key:
+            return
+        self._dispatch_rotary_hold_step(key, is_repeat=True)
+        interval_ms = max(ROTARY_HOLD_MIN_INTERVAL_MS, self._read_delay_ms())
+        self._rotary_hold_after_id = self.after(interval_ms, lambda k=key: self._rotary_hold_tick(k))
+
+    def _dispatch_rotary_hold_step(self, key: str, is_repeat: bool = False) -> None:
+        with self._rotary_hold_lock:
+            if is_repeat and self._rotary_hold_in_flight > 0:
+                return
+            self._rotary_hold_in_flight += 1
+        cmd = self._adb_base() + COMMANDS[key]
+        self.last_command_var.set(" ".join(cmd))
+        self._append_output(f"\n▶ {ACTION_NAMES[key]}\n$ {' '.join(cmd)}\n")
+        threading.Thread(target=self._rotary_hold_step_worker, args=(cmd,), daemon=True).start()
+
+    def _rotary_hold_step_worker(self, cmd: list[str]) -> None:
+        generation = self._command_generation()
+        try:
+            lines, _, stopped = self._run_tracked_command(cmd, 12.0, generation)
+        finally:
+            with self._rotary_hold_lock:
+                self._rotary_hold_in_flight = max(0, self._rotary_hold_in_flight - 1)
+        if stopped:
+            self._append_output_threadsafe("Stopped by emergency stop.\n")
+        else:
+            self._append_output_threadsafe(("\n".join(lines) if lines else "OK") + "\n")
 
     def send_rotary_command(self, key: str) -> None:
-        repeat = max(1, int(self.repeat_var.get()))
-        delay_ms = max(0, int(self.delay_ms_var.get()))
+        repeat = self._read_repeat()
+        delay_ms = self._read_delay_ms()
         cmd = self._adb_base() + COMMANDS[key]
         self._run_command_async(cmd, ACTION_NAMES[key], repeat=repeat, delay_ms=delay_ms)
 
+    def _resolved_output_dir(self) -> Path:
+        return resolve_output_dir(self.output_dir_var.get(), self.settings_store.default_output_dir)
+
+    def _commit_output_dir_entry(self, show_log: bool = False) -> Path:
+        resolved = self._resolved_output_dir()
+        self.output_dir_var.set(str(resolved))
+        changed = resolved != self.settings_store.output_dir
+        try:
+            self.settings_store.set_output_dir(str(resolved))
+        except OSError as error:
+            self._append_output(f"Could not save default folder setting: {error}\n")
+            return resolved
+        if show_log or changed:
+            self._append_output(f"Default save folder set to: {resolved}\n")
+        return resolved
+
+    def choose_output_dir(self) -> None:
+        current = self._resolved_output_dir()
+        initial_dir = current if current.exists() else DEFAULT_OUTPUT_DIR
+        selected = filedialog.askdirectory(
+            initialdir=str(initial_dir),
+            title="Choose default folder for screenshots and videos",
+            parent=self,
+        )
+        if not selected:
+            return
+        self.output_dir_var.set(str(Path(selected)))
+        self._commit_output_dir_entry(show_log=True)
+
+    def open_output_dir(self) -> None:
+        folder = self._commit_output_dir_entry(show_log=False)
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            if sys.platform.startswith("win"):
+                os.startfile(str(folder))  # type: ignore[attr-defined]
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", str(folder)])
+            else:
+                subprocess.Popen(["xdg-open", str(folder)])
+        except OSError as error:
+            self._append_output(f"Could not open folder '{folder}': {error}\n")
+
+    def toggle_video_recording(self) -> None:
+        if self.video_recording:
+            self.stop_video_recording()
+        else:
+            self.start_video_recording()
+
+    def start_video_recording(self) -> None:
+        if self.video_recording:
+            return
+        output_dir = self._commit_output_dir_entry(show_log=False)
+        adb_base = self._adb_base()
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        filename = f"aaos_video_{timestamp}.mp4"
+        local_path = output_dir / filename
+        remote_mp4 = f"/data/local/tmp/{filename}"
+        remote_pid = f"/data/local/tmp/aaos_video_{timestamp}.pid"
+
+        self.video_recording = True
+        self.video_record_stop_event.clear()
+        self._video_record_meta = (adb_base, remote_pid)
+        self._video_record_started_at = time.monotonic()
+        self.video_record_button.configure(text="■ Stop", style="Record.TButton")
+        self.last_command_var.set("● Recording video (00:00) — click Stop to save")
+        self._append_output(
+            "\n▶ Screen record\n"
+            f"$ {' '.join(adb_base + ['shell', 'screenrecord', remote_mp4])}\n"
+            f"Saving to: {local_path}\n"
+        )
+        self._schedule_video_status_tick()
+        threading.Thread(
+            target=self._video_record_worker,
+            args=(adb_base, remote_mp4, remote_pid, local_path),
+            daemon=True,
+        ).start()
+
+    def stop_video_recording(self, silent: bool = False) -> None:
+        if not self.video_recording:
+            return
+        self.video_record_stop_event.set()
+        self._cancel_video_status_tick()
+        meta = self._video_record_meta
+        if not silent:
+            self.last_command_var.set("Stopping video recording and pulling MP4…")
+            self._append_output("Stopping screen recording (finalizing MP4)…\n")
+        if meta is not None:
+            adb_base, remote_pid = meta
+            threading.Thread(
+                target=self._send_video_stop_signal,
+                args=(adb_base, remote_pid),
+                daemon=True,
+            ).start()
+
+    def _send_video_stop_signal(self, adb_base: list[str], remote_pid: str) -> None:
+        stop_cmd = build_screenrecord_stop_command(adb_base, remote_pid)
+        try:
+            self._run_process_for_screenshot(stop_cmd, timeout=8)
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+            with self.video_record_lock:
+                process = self.video_record_process
+            if process is not None and process.poll() is None:
+                try:
+                    process.terminate()
+                except OSError:
+                    pass
+
+    def _schedule_video_status_tick(self) -> None:
+        self._cancel_video_status_tick()
+        self._video_status_after_id = self.after(500, self._update_video_status_tick)
+
+    def _cancel_video_status_tick(self) -> None:
+        if self._video_status_after_id is not None:
+            try:
+                self.after_cancel(self._video_status_after_id)
+            except tk.TclError:
+                pass
+            self._video_status_after_id = None
+
+    def _update_video_status_tick(self) -> None:
+        self._video_status_after_id = None
+        if not self.video_recording or self._video_record_started_at is None:
+            return
+        elapsed = max(0, int(time.monotonic() - self._video_record_started_at))
+        mins, secs = divmod(elapsed, 60)
+        self.last_command_var.set(f"● Recording video ({mins:02d}:{secs:02d}) — click Stop to save")
+        self._video_status_after_id = self.after(500, self._update_video_status_tick)
+
+    def _video_record_worker(
+        self, adb_base: list[str], remote_mp4: str, remote_pid: str, local_path: Path
+    ) -> None:
+        start_cmd = build_screenrecord_start_command(adb_base, remote_mp4, remote_pid)
+        message = ""
+        try:
+            local_path.parent.mkdir(parents=True, exist_ok=True)
+            process = subprocess.Popen(
+                start_cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                **subprocess_no_window_options(),
+            )
+            with self.video_record_lock:
+                self.video_record_process = process
+
+            stop_requested_at: float | None = None
+            while process.poll() is None:
+                if self.video_record_stop_event.is_set():
+                    if stop_requested_at is None:
+                        stop_requested_at = time.monotonic()
+                    elif time.monotonic() - stop_requested_at > 6.0:
+                        try:
+                            process.terminate()
+                        except OSError:
+                            pass
+                        break
+                time.sleep(0.1)
+
+            try:
+                stdout, stderr = process.communicate(timeout=4)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                stdout, stderr = process.communicate()
+
+            # Allow Android MediaMuxer a brief moment to close the file handle cleanly.
+            time.sleep(0.25)
+
+            pull = self._run_process_for_screenshot(adb_base + ["pull", remote_mp4, str(local_path)], timeout=60)
+            self._run_process_for_screenshot(adb_base + ["shell", "rm", "-f", remote_mp4, remote_pid], timeout=8)
+
+            if pull.returncode != 0:
+                try:
+                    local_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                detail = (stderr or stdout or pull.stderr or pull.stdout).strip()
+                message = detail or f"Screen record failed (exit {process.returncode})."
+            elif is_valid_mp4(local_path):
+                message = f"Saved video to: {local_path}"
+            else:
+                try:
+                    local_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                detail = (stderr or stdout).strip()
+                message = detail or "Screen record failed. The pulled file was not a valid MP4."
+        except FileNotFoundError:
+            message = "adb not found. Set the full adb path or add adb to PATH."
+        except subprocess.TimeoutExpired:
+            message = "Video pull timed out. Check the emulator/device connection."
+        except OSError as error:
+            message = f"Screen record failed: {error}"
+        finally:
+            with self.video_record_lock:
+                self.video_record_process = None
+            try:
+                self.after(0, lambda text=message: self._finish_video_recording(text))
+            except tk.TclError:
+                pass
+
+    def _finish_video_recording(self, message: str) -> None:
+        self.video_recording = False
+        self._video_record_meta = None
+        self._video_record_started_at = None
+        self._cancel_video_status_tick()
+        try:
+            self.video_record_button.configure(text="Video", style="Icon.TButton")
+            self.last_command_var.set(message)
+            self._append_output(message + "\n")
+        except tk.TclError:
+            pass
+
+    def toggle_logcat_recording(self) -> None:
+        if self.logcat_recording:
+            self.stop_logcat_recording()
+        else:
+            self.start_logcat_recording()
+
+    def start_logcat_recording(self) -> None:
+        if self.logcat_recording:
+            return
+        output_dir = self._commit_output_dir_entry(show_log=False)
+        adb_base = self._adb_base()
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        filename = f"aaos_logcat_{timestamp}.txt"
+        local_path = output_dir / filename
+        cmd = build_logcat_command(adb_base)
+
+        self.logcat_recording = True
+        self.logcat_record_stop_event.clear()
+        self._logcat_record_started_at = time.monotonic()
+        self.logcat_record_button.configure(text="■ Stop", style="Record.TButton")
+        self.last_command_var.set("● Recording logcat (00:00) — click Stop to save")
+        self._append_output(
+            "\n▶ Logcat record\n"
+            f"$ {' '.join(cmd)}\n"
+            f"Saving to: {local_path}\n"
+        )
+        self._schedule_logcat_status_tick()
+        threading.Thread(
+            target=self._logcat_record_worker,
+            args=(cmd, local_path),
+            daemon=True,
+        ).start()
+
+    def stop_logcat_recording(self, silent: bool = False) -> None:
+        if not self.logcat_recording:
+            return
+        self.logcat_record_stop_event.set()
+        self._cancel_logcat_status_tick()
+        with self.logcat_record_lock:
+            process = self.logcat_record_process
+        if process is not None and process.poll() is None:
+            try:
+                process.terminate()
+            except OSError:
+                pass
+        if not silent:
+            self.last_command_var.set("Stopping logcat and saving file…")
+            self._append_output("Stopping logcat recording…\n")
+
+    def _schedule_logcat_status_tick(self) -> None:
+        self._cancel_logcat_status_tick()
+        self._logcat_status_after_id = self.after(500, self._update_logcat_status_tick)
+
+    def _cancel_logcat_status_tick(self) -> None:
+        if self._logcat_status_after_id is not None:
+            try:
+                self.after_cancel(self._logcat_status_after_id)
+            except tk.TclError:
+                pass
+            self._logcat_status_after_id = None
+
+    def _update_logcat_status_tick(self) -> None:
+        self._logcat_status_after_id = None
+        if not self.logcat_recording or self._logcat_record_started_at is None:
+            return
+        elapsed = max(0, int(time.monotonic() - self._logcat_record_started_at))
+        mins, secs = divmod(elapsed, 60)
+        self.last_command_var.set(f"● Recording logcat ({mins:02d}:{secs:02d}) — click Stop to save")
+        self._logcat_status_after_id = self.after(500, self._update_logcat_status_tick)
+
+    def _logcat_record_worker(self, cmd: list[str], local_path: Path) -> None:
+        message = ""
+        line_count = 0
+        try:
+            local_path.parent.mkdir(parents=True, exist_ok=True)
+            process = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                **subprocess_no_window_options(),
+            )
+            with self.logcat_record_lock:
+                self.logcat_record_process = process
+            if self.logcat_record_stop_event.is_set() and process.poll() is None:
+                try:
+                    process.terminate()
+                except OSError:
+                    pass
+
+            assert process.stdout is not None
+            with local_path.open("w", encoding="utf-8", newline="\n") as log_file:
+                while True:
+                    line = process.stdout.readline()
+                    if not line:
+                        if process.poll() is not None or self.logcat_record_stop_event.is_set():
+                            break
+                        continue
+                    log_file.write(line)
+                    line_count += 1
+                    if line_count % 100 == 0:
+                        log_file.flush()
+                    if self.logcat_record_stop_event.is_set():
+                        break
+                log_file.flush()
+
+            if process.poll() is None:
+                try:
+                    process.terminate()
+                except OSError:
+                    pass
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+
+            stderr_text = process.stderr.read().strip() if process.stderr is not None else ""
+            if line_count > 0:
+                message = f"Saved logcat ({line_count:,} lines) to: {local_path}"
+            else:
+                try:
+                    local_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                if stderr_text:
+                    message = f"Logcat failed: {stderr_text}"
+                else:
+                    message = "Logcat stopped: no log lines were captured."
+        except FileNotFoundError:
+            message = "adb not found. Set the full adb path or add adb to PATH."
+        except OSError as error:
+            message = f"Logcat failed: {error}"
+        finally:
+            with self.logcat_record_lock:
+                self.logcat_record_process = None
+            try:
+                self.after(0, lambda text=message: self._finish_logcat_recording(text))
+            except tk.TclError:
+                pass
+
+    def _finish_logcat_recording(self, message: str) -> None:
+        self.logcat_recording = False
+        self._logcat_record_started_at = None
+        self._cancel_logcat_status_tick()
+        try:
+            self.logcat_record_button.configure(text="Log", style="Icon.TButton")
+            self.last_command_var.set(message)
+            self._append_output(message + "\n")
+        except tk.TclError:
+            pass
+
     def take_screenshot(self) -> None:
+        output_dir = self._commit_output_dir_entry(show_log=False)
+        adb_base = self._adb_base()
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         filename = f"aaos_screenshot_{timestamp}.png"
-        downloads_dir = Path.home() / "Downloads"
-        screenshot_path = downloads_dir / filename
-        remote_path = f"/sdcard/Download/{filename}"
+        screenshot_path = output_dir / filename
+        remote_path = f"/data/local/tmp/{filename}"
 
         self.last_command_var.set(f"screencap -> adb pull -> {screenshot_path}")
         self._append_output(
             "\n▶ Screenshot\n"
-            f"$ {' '.join(self._adb_base() + ['shell', 'screencap', '-p', remote_path])}\n"
-            f"$ {' '.join(self._adb_base() + ['pull', remote_path, str(screenshot_path)])}\n"
+            f"$ {' '.join(adb_base + ['shell', 'screencap', '-p', remote_path])}\n"
+            f"$ {' '.join(adb_base + ['pull', remote_path, str(screenshot_path)])}\n"
         )
 
         thread = threading.Thread(
             target=self._screenshot_worker,
-            args=(remote_path, screenshot_path),
+            args=(adb_base, remote_path, screenshot_path),
             daemon=True,
         )
         thread.start()
@@ -1374,6 +2869,8 @@ class RotaryControlPanel(tk.Tk):
             cmd,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             check=False,
             **subprocess_no_window_options(),
@@ -1389,13 +2886,12 @@ class RotaryControlPanel(tk.Tk):
         except OSError:
             return False
 
-    def _screenshot_worker(self, remote_path: str, screenshot_path: Path) -> None:
+    def _screenshot_worker(self, adb: list[str], remote_path: str, screenshot_path: Path) -> None:
         try:
             screenshot_path.parent.mkdir(parents=True, exist_ok=True)
-            adb = self._adb_base()
 
             # More reliable than streaming PNG bytes through stdout on Windows.
-            # First write a real PNG file on the device, then pull that file to Downloads.
+            # First write a real PNG file on the device, then pull that file to the save folder.
             capture = self._run_process_for_screenshot(adb + ["shell", "screencap", "-p", remote_path])
             if capture.returncode != 0:
                 error = capture.stderr.strip() or capture.stdout.strip()
@@ -1440,40 +2936,108 @@ class RotaryControlPanel(tk.Tk):
 
     def _run_command_worker(self, cmd: list[str], repeat: int, delay_ms: int, timeout: int) -> None:
         outputs: list[str] = []
+        generation = self._command_generation()
         for index in range(repeat):
-            try:
-                completed = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout,
-                    check=False,
-                    **subprocess_no_window_options(),
-                )
-                if completed.stdout.strip():
-                    outputs.append(completed.stdout.strip())
-                if completed.stderr.strip():
-                    outputs.append(completed.stderr.strip())
-                if completed.returncode != 0:
-                    outputs.append(f"Exit code: {completed.returncode}")
-                    break
-            except FileNotFoundError:
-                outputs.append("adb not found. Set the full adb path or add adb to PATH.")
+            if generation != self.command_stop_generation:
+                outputs.append("Stopped by emergency stop.")
                 break
-            except subprocess.TimeoutExpired:
-                outputs.append("Command timeout. Check the emulator/device and authorization state.")
+            lines, failed, stopped = self._run_tracked_command(cmd, timeout, generation)
+            outputs.extend(lines)
+            if stopped:
+                outputs.append("Stopped by emergency stop.")
+                break
+            if failed:
                 break
 
             if index < repeat - 1 and delay_ms > 0:
-                time.sleep(delay_ms / 1000)
+                # Interruptible sleep so emergency stop can cut a repeat sequence short.
+                deadline = time.monotonic() + delay_ms / 1000
+                while time.monotonic() < deadline and generation == self.command_stop_generation:
+                    time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+                if generation != self.command_stop_generation:
+                    outputs.append("Stopped by emergency stop.")
+                    break
 
         if not outputs:
             outputs.append("OK")
         self.after(0, lambda: self._append_output("\n".join(outputs) + "\n"))
 
+    def _command_generation(self) -> int:
+        with self.command_processes_lock:
+            return self.command_stop_generation
+
+    def _run_tracked_command(self, cmd: list[str], timeout: float, generation: int) -> tuple[list[str], bool, bool]:
+        """Run one subprocess in a way that emergency stop can terminate.
+
+        Returns (output_lines, failed, stopped_by_emergency_stop).
+        """
+        try:
+            process = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                **subprocess_no_window_options(),
+            )
+        except FileNotFoundError:
+            return ["adb not found. Set the full adb path or add adb to PATH."], True, False
+        except OSError as error:
+            return [f"Command failed: {error}"], True, False
+
+        with self.command_processes_lock:
+            if generation != self.command_stop_generation:
+                try:
+                    process.terminate()
+                except OSError:
+                    pass
+                return [], True, True
+            self.command_processes.add(process)
+        try:
+            try:
+                stdout, stderr = process.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate()
+                return ["Command timeout. Check the emulator/device and authorization state."], True, False
+        finally:
+            with self.command_processes_lock:
+                self.command_processes.discard(process)
+
+        outputs: list[str] = []
+        if stdout and stdout.strip():
+            outputs.append(stdout.strip())
+        if stderr and stderr.strip():
+            outputs.append(stderr.strip())
+        if generation != self.command_stop_generation:
+            return outputs, True, True
+        if process.returncode != 0:
+            outputs.append(f"Exit code: {process.returncode}")
+            return outputs, True, False
+        return outputs, False, False
+
     def _append_output(self, text: str) -> None:
         self.output.insert("end", text)
         self.output.see("end")
+
+    def _append_output_threadsafe(self, text: str) -> None:
+        if threading.current_thread() is threading.main_thread():
+            self._append_output(text)
+            return
+        try:
+            self.after(0, lambda t=text: self._append_output(t))
+        except tk.TclError:
+            pass
+
+    def _set_status_threadsafe(self, text: str) -> None:
+        if threading.current_thread() is threading.main_thread():
+            self.last_command_var.set(text)
+            return
+        try:
+            self.after(0, lambda t=text: self.last_command_var.set(t))
+        except tk.TclError:
+            pass
 
 
 def main() -> None:
