@@ -12,6 +12,7 @@ from ccp import (
     RotaryControlPanel,
     TouchEventRecorder,
     assess_command_risk,
+    build_custom_command,
     build_key_event_command,
     build_key_fallback_command,
     build_logcat_command,
@@ -21,6 +22,8 @@ from ccp import (
     is_valid_mp4,
     resolve_output_dir,
     select_preferred_serial,
+    subprocess_text_options,
+    tokenize_command_line,
 )
 
 
@@ -86,7 +89,7 @@ class GestureCommandTests(unittest.TestCase):
             ["adb", "-s", "device", "shell", "input", "touchscreen", "swipe", "10", "20", "30", "40", "375"],
         )
 
-    def test_zoom_command_starts_two_swipes(self) -> None:
+    def test_zoom_command_starts_two_swipes_directly_in_adb_shell(self) -> None:
         command = RotaryControlPanel._gesture_adb_command(
             ["adb"],
             {
@@ -103,9 +106,21 @@ class GestureCommandTests(unittest.TestCase):
                 "p2y2": 50,
             },
         )
-        self.assertEqual(command[:4], ["adb", "shell", "sh", "-c"])
+        # Must pass the script directly to `adb shell` (no nested `sh -c`).
+        self.assertEqual(command[:2], ["adb", "shell"])
+        self.assertEqual(len(command), 3)
         self.assertIn(" & ", command[-1])
         self.assertTrue(command[-1].endswith("& wait"))
+
+    def test_double_tap_command_passes_script_directly_to_adb_shell(self) -> None:
+        command = RotaryControlPanel._gesture_adb_command(
+            ["adb", "-s", "car1"],
+            {"type": "double_tap", "offset_ms": 0, "duration_ms": 50, "gap_ms": 180, "x": 120, "y": 240},
+        )
+        self.assertEqual(command[:4], ["adb", "-s", "car1", "shell"])
+        self.assertEqual(len(command), 5)
+        self.assertIn("sleep 0.180", command[4])
+        self.assertEqual(command[4].count("input touchscreen tap 120 240"), 2)
 
 
 class TouchEventRecorderTests(unittest.TestCase):
@@ -160,6 +175,43 @@ add device 2: /dev/input/event5
         self.assertEqual(gesture["duration_ms"], 400)
         self.assertEqual((gesture["x1"], gesture["x2"]), (100, 900))
 
+    def test_uses_kernel_timestamps_even_when_host_pipe_bursts(self) -> None:
+        recorder = TouchEventRecorder((1001, 501), (0, 1000), (0, 500), 0, 50.0)
+        # All lines arrive at the exact same host time (50.6), simulating USB pipe buffering.
+        # Kernel timestamps still record an accurate 350ms swipe.
+        recorder.feed("[  100.250000] EV_ABS ABS_MT_TRACKING_ID 00000001", 50.6)
+        recorder.feed("[  100.250000] EV_ABS ABS_MT_POSITION_X 00000064", 50.6)
+        recorder.feed("[  100.250000] EV_ABS ABS_MT_POSITION_Y 00000064", 50.6)
+        recorder.feed("[  100.250000] EV_SYN SYN_REPORT 00000000", 50.6)
+        recorder.feed("[  100.500000] EV_ABS ABS_MT_POSITION_X 00000384", 50.6)
+        recorder.feed("[  100.500000] EV_SYN SYN_REPORT 00000000", 50.6)
+        recorder.feed("[  100.600000] EV_ABS ABS_MT_TRACKING_ID ffffffff", 50.6)
+        recorder.feed("[  100.600000] EV_SYN SYN_REPORT 00000000", 50.6)
+        gesture = recorder.finish()[0]
+        self.assertEqual(gesture["type"], "swipe")
+        self.assertEqual(gesture["duration_ms"], 350)
+
+    def test_btn_touch_up_clears_stale_coordinates(self) -> None:
+        recorder = TouchEventRecorder((1001, 501), (0, 1000), (0, 500), 0, 0.0)
+        recorder.feed("[ 1.0] EV_KEY BTN_TOUCH DOWN", 1.0)
+        recorder.feed("[ 1.0] EV_ABS ABS_X 00000064", 1.0)
+        recorder.feed("[ 1.0] EV_ABS ABS_Y 00000064", 1.0)
+        recorder.feed("[ 1.0] EV_SYN SYN_REPORT 00000000", 1.0)
+        recorder.feed("[ 1.1] EV_KEY BTN_TOUCH UP", 1.1)
+        recorder.feed("[ 1.1] EV_SYN SYN_REPORT 00000000", 1.1)
+        # Next touch starts with BTN_TOUCH DOWN before new coordinates arrive.
+        recorder.feed("[ 2.0] EV_KEY BTN_TOUCH DOWN", 2.0)
+        recorder.feed("[ 2.0] EV_SYN SYN_REPORT 00000000", 2.0)
+        recorder.feed("[ 2.05] EV_ABS ABS_X 000002bc", 2.05)
+        recorder.feed("[ 2.05] EV_ABS ABS_Y 0000012c", 2.05)
+        recorder.feed("[ 2.05] EV_SYN SYN_REPORT 00000000", 2.05)
+        recorder.feed("[ 2.1] EV_KEY BTN_TOUCH UP", 2.1)
+        recorder.feed("[ 2.1] EV_SYN SYN_REPORT 00000000", 2.1)
+        gestures = recorder.finish()
+        self.assertEqual(len(gestures), 2)
+        self.assertEqual(gestures[1]["type"], "tap")
+        self.assertEqual((gestures[1]["x"], gestures[1]["y"]), (700, 300))
+
 
 class CommandRiskTests(unittest.TestCase):
     def test_rm_is_high_risk(self) -> None:
@@ -191,6 +243,67 @@ class CommandRiskTests(unittest.TestCase):
     def test_risky_substring_inside_harmless_token_is_ignored(self) -> None:
         # "permissions" contains "rm" but must not be flagged.
         self.assertEqual(assess_command_risk(["adb", "shell", "dumpsys", "package", "permissions"])[0], "none")
+
+    def test_quoted_shell_and_path_prefixed_commands_are_caught(self) -> None:
+        level, patterns = assess_command_risk(["adb", "shell", "rm -rf /sdcard/*"])
+        self.assertEqual(level, "high")
+        self.assertIn("rm", patterns)
+
+        level, patterns = assess_command_risk(["adb", "shell", "sh", "-c", "echo hi; /system/bin/rm -rf /data"])
+        self.assertEqual(level, "high")
+        self.assertIn("rm", patterns)
+
+        self.assertEqual(assess_command_risk(["adb", "shell", "/sbin/reboot"])[0], "high")
+
+    def test_adb_uninstall_and_fastboot_wipe_vs_harmless_dash_w(self) -> None:
+        self.assertEqual(assess_command_risk(["adb", "uninstall", "com.example"])[0], "high")
+        self.assertEqual(assess_command_risk(["adb", "-s", "emu", "uninstall", "com.example"])[0], "high")
+        self.assertEqual(assess_command_risk(["fastboot", "-s", "abc", "-w"])[0], "high")
+        # Standalone `-w` on non-fastboot commands must not produce a false positive.
+        self.assertEqual(assess_command_risk(["adb", "shell", "grep", "-w", "foo", "/proc/meminfo"])[0], "none")
+
+
+class CustomCommandBuilderTests(unittest.TestCase):
+    def test_preserves_windows_backslashes_and_unwraps_quotes(self) -> None:
+        self.assertEqual(
+            tokenize_command_line(r"adb push C:\Users\me\app.apk /sdcard/"),
+            ["adb", "push", r"C:\Users\me\app.apk", "/sdcard/"],
+        )
+        self.assertEqual(
+            tokenize_command_line(r'adb push "C:\My Folder\app.apk" /sdcard/'),
+            ["adb", "push", r"C:\My Folder\app.apk", "/sdcard/"],
+        )
+
+    def test_respects_global_subcommands_and_existing_serial_flag(self) -> None:
+        # Global ADB commands must not get `-s <serial>`.
+        self.assertEqual(
+            build_custom_command("adb disconnect", adb_path="adb", serial="car1"),
+            ["adb", "disconnect"],
+        )
+        self.assertEqual(
+            build_custom_command("adb connect 192.168.1.5:5555", adb_path="adb", serial="car1"),
+            ["adb", "connect", "192.168.1.5:5555"],
+        )
+        self.assertEqual(
+            build_custom_command("adb kill-server", adb_path="adb", serial="car1"),
+            ["adb", "kill-server"],
+        )
+        # Explicit `-s` must not be duplicated.
+        self.assertEqual(
+            build_custom_command("adb -s other shell date", adb_path="adb", serial="car1"),
+            ["adb", "-s", "other", "shell", "date"],
+        )
+        # Regular command gets `-s <serial>` and custom adb path.
+        self.assertEqual(
+            build_custom_command("adb shell date", adb_path=r"C:\sdk\adb.exe", serial="car1"),
+            [r"C:\sdk\adb.exe", "-s", "car1", "shell", "date"],
+        )
+
+    def test_subprocess_text_options_enforce_utf8_replace(self) -> None:
+        opts = subprocess_text_options()
+        self.assertTrue(opts["text"])
+        self.assertEqual(opts["encoding"], "utf-8")
+        self.assertEqual(opts["errors"], "replace")
 
 
 class AdbDevicesParserTests(unittest.TestCase):

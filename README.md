@@ -24,7 +24,8 @@ A compact Python Tkinter panel for simulating Android Automotive OS rotary input
 - Timed replay of tap, double-tap, long-click, swipe, and two-finger zoom gestures
 - Replay speed control (0.25x to 2x) and dry-run preview before replaying
 - Emergency stop (**STOP ALL** button or `Esc`) that halts every running command, macro, replay, and touch/video/logcat recording
-- Confirmation dialog before dangerous commands or macro steps (`rm`, `reboot`, `pm clear`, …)
+- Scrollable, bounded log console with **Copy** and **Clear** buttons plus live step-by-step streaming for macros and repeated commands
+- Confirmation dialog before dangerous commands or macro steps (`rm`, `reboot`, `pm clear`, `adb uninstall`, …)
 - Windows no-terminal launcher via `ccp.pyw`
 
 ## Physical button gestures (press, hold, release)
@@ -75,7 +76,8 @@ Notes:
 - Lines starting with `#` are ignored.
 - If a command starts with `adb`, the tool uses the current `ADB` field.
 - If `Serial` is set, the tool automatically adds `-s <serial>` for most `adb` commands.
-- `adb devices` is kept as a global command and does not use the selected serial.
+- `adb devices`, `adb connect`, `adb disconnect`, `adb kill-server`, `adb start-server`, `adb version`, and commands that already include `-s` / `-d` / `-e` are not modified with an extra `-s <serial>`.
+- Windows paths with backslashes (e.g. `adb push C:\path\app.apk /sdcard/`) are preserved cleanly when tokenizing commands.
 - The command runner uses argument parsing, so simple ADB commands work best. Shell operators such as `>`, `|`, `&&`, and `;` are not intended for this runner.
 
 ## Macros
